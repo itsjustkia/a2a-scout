@@ -1,0 +1,15 @@
+# Ignore everything except the security analyzer (push only a2a_security_analyzer)
+/*
+!/.gitignore
+!/a2a_security_analyzer/
+
+# Standard ignores under tracked dirs
+.DS_Store
+__pycache__/
+*.py[cod]
+.env
+.venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
