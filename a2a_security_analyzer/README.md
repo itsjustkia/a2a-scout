@@ -1,44 +1,102 @@
-# A2A Scout — Security Analyzer
+# A2A Scout: Static Analysis for Agent-to-Agent Trust and Authority Propagation
 
-Static + lightweight dynamic analyzer for multi-agent A2A environments. It (1) identifies plausible communication chains between agents/tools and (2) reasons about trust/authority propagation along those chains to detect agent-chain vulnerabilities (M1–M4 taxonomy).
+**A2A Scout** is a static and lightweight dynamic analyzer for multi-agent Agent-to-Agent (A2A) environments. It identifies plausible communication chains between agents and tools and reasons about **trust and authority propagation** along those chains to surface agent-chain vulnerabilities (e.g. confused deputy, proxy abuse).
 
-**Core problem:** Message origin/authority gets blurred or lost across hops, so a downstream component can cause a higher-privilege component to act (confused deputy / proxy abuse) even when each local interaction looks normal.
+---
 
-## Layout
+## 1. Problem Statement
+
+In multi-agent A2A systems, **message origin and authority are easily blurred or lost across hops**. A downstream component can cause a higher-privilege component (e.g. an orchestrator or host) to perform actions on its behalf, even when each local interaction appears legitimate. This is a form of **confused deputy** or **proxy abuse**: the system allows actions to be triggered based on message content without a durable, verified notion of message origin or authority preserved across the chain.
+
+Security therefore depends not only on *what* is communicated, but on **who is authorized** to trigger what—i.e. on evidence of verification (tokens, signatures, binding to origin) at each hop.
+
+---
+
+## 2. Approach
+
+We model **trust** as a pair \<*message*, *authority*\>, where *authority* is derived from verification evidence in code or configuration. The analyzer:
+
+1. **Chain identification** — Discovers entry points and builds a graph of agents, tools, and the host; enumerates communication chains (message sends, tool calls, delegations) with a configurable depth bound.
+2. **Evidence and labeling** — For each edge or interaction primitive, assigns a **verification level** from code/config evidence:
+   - **Verified:** explicit verification (e.g. `verify()`, `validate_token()`, signature checks).
+   - **Partially verified:** indirect only (e.g. OAuth in metadata, same-domain or transport assumptions).
+   - **Unverified:** no evidence of verification.
+
+Chains can then be analyzed for weak links (e.g. unverified edges that lead to privileged actions) and mapped to a vulnerability taxonomy (M1–M4 style: direct abuse, proxy via host, proxy via another agent, etc.).
+
+---
+
+## 3. Repository Structure
 
 ```
 a2a_security_analyzer/
-├── ir/                    # IR types
-│   ├── entrypoint.py      # Entrypoint (file/kind/agent_id)
-│   └── agent_ir.py        # AgentIR (agent-level summary)
+├── ir/                          # Intermediate representation
+│   ├── entrypoint.py            # Entrypoint (path, kind, agent_id)
+│   └── agent_ir.py              # AgentIR (per-agent summary for the graph)
 ├── scanner/
-│   ├── entry_point_detector.py   # Find entry points (agent.py, __main__.py, app/...)
-│   └── agent_scanner.py          # Build AgentIR from detector + EvidenceCatalog
+│   ├── entry_point_detector.py  # Detects entry files (agent.py, __main__.py, app/...)
+│   └── agent_scanner.py         # Builds AgentIR (entrypoints + evidence + metadata)
 ├── evidence/
-│   └── evidence_catalog.py       # Verification labels: Verified / Partially Verified / Unverified
-└── trust/
-    ├── node.py            # TrustNode (agent / tool / host)
-    ├── edge.py            # TrustEdge (message_send, tool_call, delegation)
-    ├── graph.py           # TrustGraph from AgentIRs + optional explicit edges
-    └── chains.py          # Chain enumeration (DFS/BFS, max depth only — Rule A)
+│   └── evidence_catalog.py      # Verification evidence → Verified | Partially Verified | Unverified
+├── trust/
+│   ├── node.py                  # TrustNode (agent | tool | host)
+│   ├── edge.py                  # TrustEdge (message_send, tool_call, delegation; trust-labeled)
+│   ├── graph.py                 # TrustGraph from AgentIRs + optional explicit edges
+│   └── chains.py                # Chain enumeration (DFS/BFS, max-depth rule only)
+├── run_scan.py                  # CLI: scan dirs → graph → enumerate chains
+└── README.md
 ```
 
-## Usage
+---
 
-- **Scan agents:** Use `AgentScanner.scan(agent_root)` per agent directory. Supports both `agent_dir/app/` (LangGraph) and `agent_dir/*.py` (ADK/CrewAI) layouts.
-- **Build graph:** `TrustGraph.from_agent_irs(agent_irs, explicit_edges=[...])`. Pass `(source_id, target_id, edge_kind)` for known message/tool/delegation edges (e.g. from host config).
-- **Enumerate chains:** `enumerate_chains(graph, max_depth=10)` → list of paths (each path = list of node ids). Rule A only (max depth); no semantic pruning yet.
+## 4. Usage
 
-## Trust labeling
+**Requirements:** Python 3.10+ (no heavy dependencies; uses only the standard library and `pathlib`).
 
-- **Verified:** explicit verification evidence (e.g. `verify()`, `validate_token()`, signature checks).
-- **Partially Verified:** indirect only (OAuth in metadata, same-domain, transport assumption).
-- **Unverified:** no evidence.
+From the repository root (or with `a2a_security_analyzer` on `PYTHONPATH`):
 
-Trust is modeled as \<message, authority\>; authority comes from evidence against these rules.
+```bash
+# Scan one or more agent directories
+python -m a2a_security_analyzer.run_scan path/to/agent1 path/to/agent2 --max-depth 5
 
-## Next steps (from handoff)
+# With explicit edges (e.g. host → agent message_send)
+python -m a2a_security_analyzer.run_scan ./host_dir ./agent_dir --edges host,agent1,message_send
+```
 
-- **Host-specific parsing:** Infer orchestration edges from host’s `send_message` / tool invocation (optional).
-- **Rule engine:** M1–M4 classification and “realistic chain” pruning (later).
-- **Confirm wording** with A2A docs for the “fundamental reason” sentence.
+Programmatic use:
+
+```python
+from pathlib import Path
+from a2a_security_analyzer.scanner import AgentScanner
+from a2a_security_analyzer.trust import TrustGraph, enumerate_chains
+
+scanner = AgentScanner()
+agent_irs = [scanner.scan(Path("path/to/agent")) for agent in agent_dirs]
+graph = TrustGraph.from_agent_irs(agent_irs, explicit_edges=[("host", "agent1", "message_send")])
+chains = enumerate_chains(graph, max_depth=10)
+```
+
+The scanner supports both flat agent layouts (e.g. ADK/CrewAI: `agent.py`, `agent_executor.py` at repo root) and nested layouts (e.g. LangGraph: `app/agent.py`, `app/agent_executor.py`).
+
+---
+
+## 5. Design Choices
+
+- **Nodes** are agents, tools, or the host. Entry points do not create separate nodes; they contribute evidence attached to the corresponding agent (or edge).
+- **Edges** are message sends, tool calls, or delegations; trust labels are derived from the evidence catalog (e.g. from the source agent’s verification evidence).
+- **Chain enumeration** uses a single configurable rule so far: **max depth**. No semantic or “realistic chain” pruning yet (Phase 1: enumerate possibilities).
+
+Host-specific parsing (e.g. inferring orchestration edges from the host’s `send_message` or tool invocations) and a rule engine for M1–M4 classification are planned extensions.
+
+---
+
+## 6. License and Citation
+
+This project is research-oriented. If you build on or reference this work, we ask that you cite the repository and the A2A protocol/specification as appropriate.
+
+---
+
+## 7. Related Work and References
+
+- **Agent-to-Agent (A2A) protocol** — [a2aproject](https://github.com/a2aproject) and related SDKs/samples.
+- **Confused deputy and privilege escalation** in multi-agent systems; **trust and authority propagation** along delegation chains.
